@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { anyApi } from "convex/server";
-import { TenkiSandbox } from "@tenkicloud/sandbox";
+import { QuotaExceededError, TenkiSandbox } from "@tenkicloud/sandbox";
 import { adoptionTag, isLive } from "../dist/client/internal.js";
 
 function envLocal() {
@@ -56,16 +56,41 @@ live.setAdminAuth(adminKey);
 const sdk = new TenkiSandbox();
 const api = anyApi;
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Every e2e run shares the Test workspace's 5 live sandboxes, and runs for
+// different refs overlap: a batch of merges makes Renovate rebase all its PRs
+// at once. A call that starts a sandbox (create, fork, resume) waits for
+// another run to free a slot instead of failing, until the run is 15 minutes
+// old, so it ends, and its cleanup runs, well inside the job's timeout.
+const retryQuotaUntil = Date.now() + 15 * 60_000;
+const isQuotaError = (err) =>
+  err instanceof QuotaExceededError || err?.data?.code === "quota_exceeded";
+async function whenSlotFree(fn) {
+  for (let delayMs = 5_000; ; delayMs = Math.min(delayMs * 2, 30_000)) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isQuotaError(err) || Date.now() >= retryQuotaUntil) throw err;
+      // Jitter, so runs waiting on the same slot don't all retry together.
+      const waitMs = delayMs + Math.random() * 2_000;
+      console.log(
+        `    workspace full; retrying in ${Math.round(waitMs / 1000)}s`,
+      );
+      await sleep(waitMs);
+    }
+  }
+}
+
 const act = (name, args) => http.action(api.e2e[name], args);
 const get = (ownerId, key) => http.query(api.e2eQueries.get, { ownerId, key });
 const create = (ownerId, key) =>
-  act("create", { ownerId, key, tags: [runTag] });
+  whenSlotFree(() => act("create", { ownerId, key, tags: [runTag] }));
 const exec = (who, command, options = {}) =>
   act("exec", { ...who, command, ...options });
 const liveSessions = async (tag) =>
   (await sdk.list({ tags: [tag] })).filter(isLive);
 const codeIs = (code) => (err) => err?.data?.code === code;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(what, fn, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
@@ -109,7 +134,11 @@ try {
       unsubscribe();
       assert.equal(sandbox.phase, "ready");
       assert.ok(sandbox.sessionId);
-      assert.deepEqual(phases, ["provisioning", "ready"]);
+      // A create retried on a full workspace records "error" before it succeeds.
+      assert.deepEqual(phases.slice(phases.lastIndexOf("error") + 1), [
+        "provisioning",
+        "ready",
+      ]);
     },
   );
 
@@ -173,10 +202,9 @@ try {
   await scenario("create adopts an orphan from a crashed create", async () => {
     const dave = owner("dave");
     const tag = await adoptionTag(namespace, dave, "main");
-    const orphan = await sdk.create({
-      tags: [tag, runTag],
-      maxDurationMs: 15 * 60_000,
-    });
+    const orphan = await whenSlotFree(() =>
+      sdk.create({ tags: [tag, runTag], maxDurationMs: 15 * 60_000 }),
+    );
     const sandbox = await create(dave, "main");
     assert.equal(sandbox.sessionId, orphan.id);
     assert.equal((await liveSessions(tag)).length, 1);
@@ -290,7 +318,10 @@ try {
     async () => {
       assert.equal((await act("pause", alice)).phase, "paused");
       await assert.rejects(exec(alice, "true"), codeIs("not_ready"));
-      assert.equal((await act("resume", alice)).phase, "ready");
+      assert.equal(
+        (await whenSlotFree(() => act("resume", alice))).phase,
+        "ready",
+      );
       assert.equal(
         await act("readText", { ...alice, path: "/home/tenki/hello.txt" }),
         "héllo\n",
@@ -328,7 +359,7 @@ try {
         name: snapshotName,
         tags: [runTag],
       };
-      const forked = await act("fork", forkArgs);
+      const forked = await whenSlotFree(() => act("fork", forkArgs));
       assert.equal(forked.phase, "ready");
       assert.notEqual(
         forked.sessionId,
@@ -370,11 +401,13 @@ try {
       "a sandbox that reaches its deadline is caught up by reconcile",
       async () => {
         const gina = { ownerId: owner("gina"), key: "main" };
-        const row = await act("createShortLived", {
-          ...gina,
-          maxDurationMs: 60_000,
-          tags: [runTag],
-        });
+        const row = await whenSlotFree(() =>
+          act("createShortLived", {
+            ...gina,
+            maxDurationMs: 60_000,
+            tags: [runTag],
+          }),
+        );
         await exec(gina, "true");
         await until(
           "the deadline to pass",
@@ -395,11 +428,13 @@ try {
         const after = await get(gina.ownerId, gina.key);
         assert.ok(["paused", "terminated"].includes(after.phase), after.phase);
         await assert.rejects(exec(gina, "true"), codeIs("not_ready"));
-        const again = await act("createShortLived", {
-          ...gina,
-          maxDurationMs: 60_000,
-          tags: [runTag],
-        });
+        const again = await whenSlotFree(() =>
+          act("createShortLived", {
+            ...gina,
+            maxDurationMs: 60_000,
+            tags: [runTag],
+          }),
+        );
         assert.equal(again.phase, "ready");
         assert.equal((await exec(gina, "true")).exitCode, 0);
         await act("destroy", gina);
