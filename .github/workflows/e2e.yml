@@ -9,8 +9,11 @@ on:
   workflow_dispatch:
 
 # One group per event and ref: a newer push supersedes its own pending run, and
-# runs for different refs proceed. A run keeps at most 2 sandboxes alive, so two
-# overlapping runs fit the Test workspace's 5 active sandboxes.
+# runs for different refs proceed. A run keeps at most 2 sandboxes alive, so
+# more than two overlapping runs can fill the Test workspace's 5 active
+# sandboxes; scripts/e2e.mjs then waits for a free slot. Not one group for the
+# whole repo: a group keeps one pending run and cancels the rest, which would
+# leave PRs with a cancelled required check.
 concurrency:
   group: e2e-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
