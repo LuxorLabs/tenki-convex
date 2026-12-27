@@ -298,27 +298,44 @@ test("argv runs a program, never the wrapper's shell builtins", () => {
   }
 });
 
-// The guest agent ends a timed-out command by signalling only the process it started.
-test("signalling the started process ends the command and keeps its output", async () => {
-  const marker = `tenki-cvx-test-${process.pid}`;
-  const [bash, ...args] = cappedArgv(
-    ["bash", "-c", `echo hi; exec -a ${marker} sleep 30`],
-    1 << 20,
-  );
-  const child = spawn(bash, args);
-  let out = "";
-  child.stdout.on("data", (b) => (out += b));
-  const closed = new Promise((r) => child.on("close", r));
-  await new Promise((r) => setTimeout(r, 500));
-  child.kill("SIGTERM");
-  const ended = await Promise.race([
-    closed.then(() => true),
-    new Promise((r) => setTimeout(() => r(false), 5000)),
-  ]);
-  const left = spawnSync("pgrep", ["-f", marker]).stdout.toString().trim();
-  if (left) spawnSync("pkill", ["-f", marker]);
-  expect({ ended, out, left }).toEqual({ ended: true, out: "hi\n", left: "" });
-}, 10_000);
+// The guest agent sends TERM to every process of a timed-out run; older agents
+// signal only the process they started.
+test.each([
+  { signalled: "every process of the run", target: (pid: number) => -pid },
+  { signalled: "only the started process", target: (pid: number) => pid },
+])(
+  "signalling $signalled ends the command and keeps its output",
+  async ({ target }) => {
+    const marker = `tenki-cvx-test-${process.pid}`;
+    const [bash, ...args] = cappedArgv(
+      ["bash", "-c", `echo hi; echo oops >&2; exec -a ${marker} sleep 30`],
+      1 << 20,
+    );
+    // detached gives the run its own process group, so -pid reaches all of it.
+    const child = spawn(bash, args, { detached: true });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    const closed = new Promise((r) => child.on("close", r));
+    await new Promise((r) => setTimeout(r, 500));
+    process.kill(target(child.pid!), "SIGTERM");
+    const ended = await Promise.race([
+      closed.then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 5000)),
+    ]);
+    const left = spawnSync("pgrep", ["-f", marker]).stdout.toString().trim();
+    if (left) spawnSync("pkill", ["-f", marker]);
+    expect({ ended, out, err, signal: child.signalCode, left }).toEqual({
+      ended: true,
+      out: "hi\n",
+      err: "oops\n",
+      signal: "SIGTERM",
+      left: "",
+    });
+  },
+  10_000,
+);
 
 test("an exit file caught mid-write reads as still running", () => {
   expect(parseStatus("exited  12\nout", 100)).toMatchObject({

@@ -122,12 +122,13 @@ minutes.
 The SDK holds a command's whole output in memory, including through `run()`, so
 output is capped in the guest: every command runs under a fixed `bash -c` script
 that points its stdout and stderr at `head -c` processes that drain the rest,
-then `exec`s the command. The guest agent signals only the process it started,
-so the command has to be that process: its timeout then reaches the command, and
-its exit status and signal are reported as before. The client asks for one byte
-more than `maxOutputBytes` (1 MiB by default) so it can flag truncation. The
-result fits in a Convex value, and a command that prints gigabytes costs the
-action nothing.
+then `exec`s the command, so the exit status and signal the guest agent reports
+are the command's own. On a timeout the agent sends `TERM` to every process of
+the run. `head` holds its output until it exits, so both `head` processes ignore
+`TERM` and end when the command closes its output; otherwise the output printed
+before the timeout would be lost. The client asks for one byte more than
+`maxOutputBytes` (1 MiB by default) so it can flag truncation. The result fits
+in a Convex value, and a command that prints gigabytes costs the action nothing.
 
 ## Background processes
 
