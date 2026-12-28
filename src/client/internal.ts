@@ -103,11 +103,13 @@ export function toArgv(command: string | string[]): string[] {
 
 // The SDK buffers a command's whole output in the action's memory, so the cap is
 // applied in the guest: each stream keeps its first $1 bytes and drains the rest.
-// The command then replaces the shell, because the guest agent signals only the
-// process it started: its timeout must reach the command, not a wrapper.
+// The command then replaces the shell, so its exit status and signal are the ones
+// the guest agent reports. On a timeout the agent sends TERM to every process of
+// the run; head holds its output until it exits, so the caps ignore TERM and end
+// when the command closes its output.
 export const EXEC_SCRIPT = `max=$1
 shift
-exec > >(head -c "$max"; cat > /dev/null) 2> >(head -c "$max" >&2; cat > /dev/null)
+exec > >(trap "" TERM; head -c "$max"; cat > /dev/null) 2> >(trap "" TERM; head -c "$max" >&2; cat > /dev/null)
 exec "$@"`;
 
 /** Runs `argv` with each output stream capped at `maxBytes` inside the sandbox. */
